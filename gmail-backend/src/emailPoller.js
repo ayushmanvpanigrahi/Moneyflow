@@ -1,6 +1,7 @@
 // src/emailPoller.js
 const { fetchUnreadEmailsFromSender, sendReply, markAsRead } = require('./gmailService');
 const { generateReplyMessage } = require('./replyGenerator');
+const { ensureFreshToken } = require('./auth');
 
 // Track already-replied message IDs in memory (so we don't double-reply in same session)
 const repliedMessageIds = new Set();
@@ -16,6 +17,9 @@ async function checkAndReply(auth) {
   console.log(`\n🔍 [${new Date().toLocaleTimeString()}] Checking emails from: ${allowedSender}`);
 
   try {
+    // Refresh access token via IPv4 before any Gmail API call
+    await ensureFreshToken(auth);
+
     const emails = await fetchUnreadEmailsFromSender(auth, allowedSender);
 
     if (emails.length === 0) {

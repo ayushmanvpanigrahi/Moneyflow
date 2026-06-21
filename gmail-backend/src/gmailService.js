@@ -1,37 +1,108 @@
 // src/gmailService.js
-const { google } = require('googleapis');
+// Uses direct HTTPS calls instead of the googleapis library to avoid
+// gzip/ERR_STREAM_PREMATURE_CLOSE errors in gaxios/node-fetch on Windows.
+const https = require('https');
+
+/**
+ * Makes an authenticated GET request to the Gmail REST API over IPv4.
+ */
+function gmailGet(accessToken, path) {
+  return new Promise((resolve, reject) => {
+    const options = {
+      hostname: 'gmail.googleapis.com',
+      path: `/gmail/v1/users/me/${path}`,
+      method: 'GET',
+      family: 4, // Force IPv4
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'application/json',
+        // Do NOT send Accept-Encoding: gzip — avoids Gunzip premature close bug
+      },
+    };
+
+    const req = https.request(options, (res) => {
+      let data = '';
+      res.on('data', (chunk) => { data += chunk; });
+      res.on('end', () => {
+        try {
+          const parsed = JSON.parse(data);
+          if (parsed.error) {
+            return reject(new Error(`Gmail API error: ${parsed.error.message || JSON.stringify(parsed.error)}`));
+          }
+          resolve(parsed);
+        } catch (e) {
+          reject(new Error('Failed to parse Gmail API response: ' + data));
+        }
+      });
+    });
+
+    req.on('error', reject);
+    req.setTimeout(15000, () => req.destroy(new Error('Gmail API request timed out')));
+    req.end();
+  });
+}
+
+/**
+ * Makes an authenticated POST request to the Gmail REST API over IPv4.
+ */
+function gmailPost(accessToken, path, body) {
+  return new Promise((resolve, reject) => {
+    const bodyStr = JSON.stringify(body);
+
+    const options = {
+      hostname: 'gmail.googleapis.com',
+      path: `/gmail/v1/users/me/${path}`,
+      method: 'POST',
+      family: 4,
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(bodyStr),
+        Accept: 'application/json',
+      },
+    };
+
+    const req = https.request(options, (res) => {
+      let data = '';
+      res.on('data', (chunk) => { data += chunk; });
+      res.on('end', () => {
+        try {
+          const parsed = JSON.parse(data);
+          if (parsed.error) {
+            return reject(new Error(`Gmail API error: ${parsed.error.message || JSON.stringify(parsed.error)}`));
+          }
+          resolve(parsed);
+        } catch (e) {
+          reject(new Error('Failed to parse Gmail API response: ' + data));
+        }
+      });
+    });
+
+    req.on('error', reject);
+    req.setTimeout(15000, () => req.destroy(new Error('Gmail API request timed out')));
+    req.write(bodyStr);
+    req.end();
+  });
+}
 
 /**
  * Fetches unread emails from the allowed sender only.
  * Returns an array of parsed email objects.
  */
 async function fetchUnreadEmailsFromSender(auth, senderEmail) {
-  const gmail = google.gmail({ version: 'v1', auth });
+  const accessToken = auth.credentials.access_token;
+  const query = encodeURIComponent(`from:${senderEmail} is:unread`);
 
-  // Search for UNREAD emails FROM the specific sender only
-  const query = `from:${senderEmail} is:unread`;
+  const listData = await gmailGet(accessToken, `messages?q=${query}&maxResults=10`);
+  const messages = listData.messages || [];
 
-  const listResponse = await gmail.users.messages.list({
-    userId: 'me',
-    q: query,
-    maxResults: 10,
-  });
-
-  const messages = listResponse.data.messages || [];
-
-  if (messages.length === 0) {
-    return [];
-  }
+  if (messages.length === 0) return [];
 
   // Fetch full details for each message
   const emailDetails = await Promise.all(
     messages.map(async (msg) => {
-      const detail = await gmail.users.messages.get({
-        userId: 'me',
-        id: msg.id,
-        format: 'full',
-      });
-      return parseEmail(detail.data);
+      const detail = await gmailGet(accessToken, `messages/${msg.id}?format=full`);
+      return parseEmail(detail);
     })
   );
 
@@ -43,12 +114,10 @@ async function fetchUnreadEmailsFromSender(auth, senderEmail) {
  */
 function parseEmail(rawMessage) {
   const headers = rawMessage.payload.headers;
-
   const getHeader = (name) =>
     headers.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value || '';
 
   const fromHeader = getHeader('From');
-  // Extract name and email from "Name <email>" format
   const nameMatch = fromHeader.match(/^([^<]+)</);
   const emailMatch = fromHeader.match(/<([^>]+)>/);
 
@@ -73,13 +142,12 @@ function parseEmail(rawMessage) {
  * Sends a reply email to the given message.
  */
 async function sendReply(auth, originalEmail, replyBody) {
-  const gmail = google.gmail({ version: 'v1', auth });
+  const accessToken = auth.credentials.access_token;
 
   const replySubject = originalEmail.subject.startsWith('Re:')
     ? originalEmail.subject
     : `Re: ${originalEmail.subject}`;
 
-  // Build the raw RFC 2822 email
   const rawEmail = [
     `From: ${process.env.MY_EMAIL}`,
     `To: ${originalEmail.senderEmail}`,
@@ -91,19 +159,15 @@ async function sendReply(auth, originalEmail, replyBody) {
     replyBody,
   ].join('\r\n');
 
-  // Encode to base64url (required by Gmail API)
   const encodedMessage = Buffer.from(rawEmail)
     .toString('base64')
     .replace(/\+/g, '-')
     .replace(/\//g, '_')
     .replace(/=+$/, '');
 
-  await gmail.users.messages.send({
-    userId: 'me',
-    requestBody: {
-      raw: encodedMessage,
-      threadId: originalEmail.threadId,
-    },
+  await gmailPost(accessToken, 'messages/send', {
+    raw: encodedMessage,
+    threadId: originalEmail.threadId,
   });
 
   console.log(`✅ Reply sent to: ${originalEmail.senderEmail}`);
@@ -113,14 +177,10 @@ async function sendReply(auth, originalEmail, replyBody) {
  * Marks an email as READ so we don't reply to it again.
  */
 async function markAsRead(auth, messageId) {
-  const gmail = google.gmail({ version: 'v1', auth });
+  const accessToken = auth.credentials.access_token;
 
-  await gmail.users.messages.modify({
-    userId: 'me',
-    id: messageId,
-    requestBody: {
-      removeLabelIds: ['UNREAD'],
-    },
+  await gmailPost(accessToken, `messages/${messageId}/modify`, {
+    removeLabelIds: ['UNREAD'],
   });
 
   console.log(`📖 Marked message ${messageId} as read.`);

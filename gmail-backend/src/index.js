@@ -1,7 +1,15 @@
 // src/index.js
-// Force IPv4 — fixes "Premature close" error during Google OAuth token exchange
+// Force IPv4 globally — fixes "Premature close" on Google APIs (googleapis uses its own HTTP agent)
 const dns = require('dns');
 dns.setDefaultResultOrder('ipv4first');
+
+// Patch the global HTTPS agent to force IPv4 at socket level.
+// This fixes googleapis / google-auth-library which bypass dns.setDefaultResultOrder().
+const https = require('https');
+const http = require('http');
+https.globalAgent = new https.Agent({ family: 4 });
+http.globalAgent = new http.Agent({ family: 4 });
+
 
 require('dotenv').config();
 const express = require('express');
@@ -165,6 +173,18 @@ app.post('/poller/check-now', async (req, res) => {
   } catch (error) {
     res.status(500).json({ error: 'Email check failed', details: error.message });
   }
+});
+
+/**
+ * Preview the auto-reply message without sending anything
+ * POST /poller/debug-reply
+ */
+app.post('/poller/debug-reply', (req, res) => {
+  const { generateReplyMessage } = require('./replyGenerator');
+  const senderName = req.body.senderName || 'Test User';
+  const subject = req.body.subject || 'Test Subject';
+  const preview = generateReplyMessage(senderName, subject);
+  res.json({ preview, senderName, subject });
 });
 
 // ─────────────────────────────────────────────
