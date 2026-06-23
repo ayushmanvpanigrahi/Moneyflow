@@ -2,17 +2,25 @@
 const { fetchUnreadEmailsFromSender, sendReply, markAsRead } = require('./gmailService');
 const { generateReplyMessage } = require('./replyGenerator');
 const { ensureFreshToken } = require('./auth');
+const { getAllowedSender } = require('./settingsStore');
 
-// Track already-replied message IDs in memory (so we don't double-reply in same session)
+// Track already-replied message IDs in memory (prevents double-reply in same session)
 const repliedMessageIds = new Set();
 
 /**
  * Core function: checks for new emails from the allowed sender
  * and sends auto-replies to each unread one.
+ * Reads the sender email dynamically from settingsStore — so changes
+ * made via the app Settings tab take effect immediately.
  */
 async function checkAndReply(auth) {
-  const allowedSender = process.env.ALLOWED_SENDER;
-  const myEmail = process.env.MY_EMAIL;
+  // Always read from settingsStore — NOT from process.env directly
+  const allowedSender = getAllowedSender();
+
+  if (!allowedSender) {
+    console.log('⚠️  No sender email configured. Set one in the app Settings tab.');
+    return { checked: false, repliedCount: 0, reason: 'No sender email set' };
+  }
 
   console.log(`\n🔍 [${new Date().toLocaleTimeString()}] Checking emails from: ${allowedSender}`);
 
@@ -44,18 +52,18 @@ async function checkAndReply(auth) {
         continue;
       }
 
-      console.log(`📧 Processing email: "${email.subject}" from ${email.senderName}`);
+      console.log(`📧 Processing: "${email.subject}" from ${email.senderName}`);
 
-      // Generate the personalized reply
+      // Generate personalized reply
       const replyBody = generateReplyMessage(email.senderName, email.subject);
 
       // Send the reply
       await sendReply(auth, email, replyBody);
 
-      // Mark original email as read so it's not picked up again
+      // Mark original as read so it won't be picked up again
       await markAsRead(auth, email.id);
 
-      // Remember this message ID for this session
+      // Remember this ID for this session
       repliedMessageIds.add(email.id);
 
       repliedCount++;
@@ -64,6 +72,7 @@ async function checkAndReply(auth) {
     }
 
     return { checked: true, repliedCount };
+
   } catch (error) {
     console.error('❌ Error during email check:', error.message);
     throw error;

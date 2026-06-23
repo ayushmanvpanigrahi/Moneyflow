@@ -1,84 +1,62 @@
-import { StatusBar, StyleSheet, useColorScheme, View, Text } from 'react-native';
-import {
-  SafeAreaProvider,
-  useSafeAreaInsets,
-} from 'react-native-safe-area-context';
+// App.tsx
+import React, {useState, useEffect} from 'react';
+import {View, ActivityIndicator, StyleSheet} from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import LoginScreen from './src/screens/LoginScreen';
+import AppNavigator from './src/navigation/AppNavigator';
 
-function App() {
-  const isDarkMode = useColorScheme() === 'dark';
+export default function App() {
+  const [isLoggedIn, setIsLoggedIn] = useState(false);
+  const [checking, setChecking] = useState(true);
 
-  return (
-    <SafeAreaProvider>
-      <StatusBar barStyle={isDarkMode ? 'light-content' : 'dark-content'} />
-      <AppContent />
-    </SafeAreaProvider>
-  );
-}
+  // On app start — check if user is already logged in
+  useEffect(() => {
+    checkLoginState();
+  }, []);
 
-function AppContent() {
-  const isDarkMode = useColorScheme() === 'dark';
-  const safeAreaInsets = useSafeAreaInsets();
+  const checkLoginState = async () => {
+    try {
+      const stored = await AsyncStorage.getItem('userInfo');
+      if (stored) {
+        setIsLoggedIn(true);
+      }
+    } catch (err) {
+      console.error('Failed to read login state:', err);
+    } finally {
+      setChecking(false);
+    }
+  };
 
-  return (
-    <View style={[
-      styles.container,
-      isDarkMode ? styles.darkContainer : styles.lightContainer,
-      { paddingTop: safeAreaInsets.top, paddingBottom: safeAreaInsets.bottom }
-    ]}>
-      <View style={styles.card}>
-        <Text style={[styles.title, isDarkMode ? styles.darkText : styles.lightText]}>
-          Hello World
-        </Text>
-        <Text style={[styles.subtitle, isDarkMode ? styles.darkSubtitleText : styles.lightSubtitleText]}>
-          Welcome to Moneyflow
-        </Text>
+  const handleLoginSuccess = (userInfo: any) => {
+    setIsLoggedIn(true);
+  };
+
+  const handleLogout = () => {
+    setIsLoggedIn(false);
+  };
+
+  // Show spinner while checking stored login
+  if (checking) {
+    return (
+      <View style={styles.loading}>
+        <ActivityIndicator size="large" color="#4F46E5" />
       </View>
-    </View>
-  );
+    );
+  }
+
+  // Route to Login or main app
+  if (!isLoggedIn) {
+    return <LoginScreen onLoginSuccess={handleLoginSuccess} />;
+  }
+
+  return <AppNavigator onLogout={handleLogout} />;
 }
 
 const styles = StyleSheet.create({
-  container: {
+  loading: {
     flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingHorizontal: 24,
-  },
-  lightContainer: {
-    backgroundColor: '#F8F9FA',
-  },
-  darkContainer: {
-    backgroundColor: '#0F172A',
-  },
-  card: {
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  title: {
-    fontSize: 36,
-    fontWeight: '800',
-    marginBottom: 8,
-    textAlign: 'center',
-    letterSpacing: -0.5,
-  },
-  lightText: {
-    color: '#0F172A',
-  },
-  darkText: {
-    color: '#F8F9FA',
-  },
-  subtitle: {
-    fontSize: 16,
-    fontWeight: '500',
-    textAlign: 'center',
-  },
-  lightSubtitleText: {
-    color: '#64748B',
-  },
-  darkSubtitleText: {
-    color: '#94A3B8',
+    backgroundColor: '#ffffff',
   },
 });
-
-export default App;
-

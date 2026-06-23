@@ -1,5 +1,5 @@
 // src/index.js
-// Force IPv4 globally — fixes "Premature close" on Google APIs (googleapis uses its own HTTP agent)
+// Force IPv4 globally — fixes "Premature close" on Google APIs
 const dns = require('dns');
 dns.setDefaultResultOrder('ipv4first');
 
@@ -10,13 +10,13 @@ const http = require('http');
 https.globalAgent = new https.Agent({ family: 4 });
 http.globalAgent = new http.Agent({ family: 4 });
 
-
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const cron = require('node-cron');
 const { createOAuth2Client, getAuthUrl, getTokensFromCode } = require('./auth');
 const { checkAndReply } = require('./emailPoller');
+const { getSettings, getAllowedSender, setAllowedSender } = require('./settingsStore');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -36,13 +36,12 @@ let cronJob = null;
 // ─────────────────────────────────────────────
 
 /**
- * STEP 1: Start OAuth2 login flow
- * Visit this URL in your browser to authorize Gmail access
  * GET /auth/start
+ * Returns the Google OAuth2 URL for the app to open in a browser.
  */
 app.get('/auth/start', (req, res) => {
   const authUrl = getAuthUrl(oauth2Client);
-  console.log('\n🔐 Auth URL generated. Open this in your browser:\n', authUrl);
+  console.log('\n🔐 Auth URL generated.');
   res.json({
     message: 'Open this URL in your browser to authorize Gmail access',
     authUrl,
@@ -50,8 +49,8 @@ app.get('/auth/start', (req, res) => {
 });
 
 /**
- * STEP 2: Google redirects here after the user approves access
  * GET /auth/callback?code=...
+ * Google redirects here after the user approves access.
  */
 app.get('/auth/callback', async (req, res) => {
   const { code } = req.query;
@@ -64,8 +63,7 @@ app.get('/auth/callback', async (req, res) => {
     const tokens = await getTokensFromCode(oauth2Client, code);
 
     console.log('\n✅ Authentication successful!');
-    console.log('📋 Your refresh token (save this in .env as GOOGLE_REFRESH_TOKEN):');
-    console.log(tokens.refresh_token || '(no new refresh token — existing one still works)');
+    console.log('📋 Refresh token:', tokens.refresh_token || '(existing token still valid)');
 
     res.json({
       message: 'Authentication successful! Copy the refresh_token into your .env file.',
@@ -79,13 +77,97 @@ app.get('/auth/callback', async (req, res) => {
   }
 });
 
+/**
+ * GET /auth/status
+ * The app calls this to check if the backend is authenticated.
+ * Used on app startup to decide whether to show the login screen.
+ */
+app.get('/auth/status', (req, res) => {
+  const authenticated = !!process.env.GOOGLE_REFRESH_TOKEN;
+  res.json({
+    authenticated,
+    myEmail: authenticated ? process.env.MY_EMAIL : null,
+  });
+});
+
+// ─────────────────────────────────────────────
+// SETTINGS ROUTES  ← NEW
+// ─────────────────────────────────────────────
+
+/**
+ * GET /settings
+ * Returns all current settings — the app uses this to populate the Settings screen.
+ */
+app.get('/settings', (req, res) => {
+  res.json(getSettings());
+});
+
+/**
+ * GET /settings/sender
+ * Returns just the currently watched sender email.
+ */
+app.get('/settings/sender', (req, res) => {
+  const allowedSender = getAllowedSender();
+  res.json({
+    allowedSender: allowedSender || null,
+    isSet: !!allowedSender,
+  });
+});
+
+/**
+ * POST /settings/sender
+ * App sends { "senderEmail": "someone@gmail.com" } to update the watched sender.
+ * If the poller is running, it restarts automatically with the new email.
+ *
+ * Body: { senderEmail: string }
+ */
+app.post('/settings/sender', (req, res) => {
+  const { senderEmail } = req.body;
+
+  if (!senderEmail) {
+    return res.status(400).json({ error: 'senderEmail is required in request body' });
+  }
+
+  try {
+    setAllowedSender(senderEmail);
+
+    // If poller is running, restart it so it picks up the new sender immediately
+    if (pollerActive && cronJob) {
+      cronJob.stop();
+      cronJob = null;
+      pollerActive = false;
+
+      console.log('🔄 Restarting poller with new sender email...');
+
+      const intervalMinutes = parseInt(process.env.POLL_INTERVAL_MINUTES || '1', 10);
+      const cronExpression = `*/${intervalMinutes} * * * *`;
+
+      checkAndReply(oauth2Client).catch(console.error);
+      cronJob = cron.schedule(cronExpression, () => {
+        checkAndReply(oauth2Client).catch(console.error);
+      });
+      pollerActive = true;
+
+      console.log(`✅ Poller restarted — now watching: ${senderEmail}`);
+    }
+
+    res.json({
+      message: `Sender email updated successfully`,
+      allowedSender: senderEmail,
+      pollerRestarted: pollerActive,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 // ─────────────────────────────────────────────
 // EMAIL POLLER ROUTES
 // ─────────────────────────────────────────────
 
 /**
- * Start the auto-reply poller
  * POST /poller/start
+ * Starts the auto-reply poller.
  */
 app.post('/poller/start', (req, res) => {
   if (pollerActive) {
@@ -98,10 +180,17 @@ app.post('/poller/start', (req, res) => {
     });
   }
 
+  const allowedSender = getAllowedSender();
+  if (!allowedSender) {
+    return res.status(400).json({
+      error: 'No sender email set. POST to /settings/sender first.',
+    });
+  }
+
   const intervalMinutes = parseInt(process.env.POLL_INTERVAL_MINUTES || '1', 10);
   const cronExpression = `*/${intervalMinutes} * * * *`;
 
-  console.log(`\n🚀 Starting email poller (every ${intervalMinutes} minute(s))...`);
+  console.log(`\n🚀 Starting poller (every ${intervalMinutes} min) watching: ${allowedSender}`);
 
   // Run once immediately
   checkAndReply(oauth2Client).catch(console.error);
@@ -114,17 +203,17 @@ app.post('/poller/start', (req, res) => {
   pollerActive = true;
 
   res.json({
-    message: `Email poller started. Checking every ${intervalMinutes} minute(s).`,
+    message: `Poller started. Checking every ${intervalMinutes} minute(s).`,
     active: true,
-    allowedSender: process.env.ALLOWED_SENDER,
+    allowedSender,
     myEmail: process.env.MY_EMAIL,
     intervalMinutes,
   });
 });
 
 /**
- * Stop the auto-reply poller
  * POST /poller/stop
+ * Stops the auto-reply poller.
  */
 app.post('/poller/stop', (req, res) => {
   if (!pollerActive) {
@@ -143,13 +232,13 @@ app.post('/poller/stop', (req, res) => {
 });
 
 /**
- * Get poller status
  * GET /poller/status
+ * Returns current poller state — the Home screen polls this every few seconds.
  */
 app.get('/poller/status', (req, res) => {
   res.json({
     active: pollerActive,
-    allowedSender: process.env.ALLOWED_SENDER,
+    allowedSender: getAllowedSender(),
     myEmail: process.env.MY_EMAIL,
     intervalMinutes: process.env.POLL_INTERVAL_MINUTES || '1',
     authenticated: !!process.env.GOOGLE_REFRESH_TOKEN,
@@ -157,13 +246,20 @@ app.get('/poller/status', (req, res) => {
 });
 
 /**
- * Manually trigger a single email check
  * POST /poller/check-now
+ * Manually triggers one email check immediately.
  */
 app.post('/poller/check-now', async (req, res) => {
   if (!process.env.GOOGLE_REFRESH_TOKEN) {
     return res.status(401).json({
       error: 'Not authenticated. Visit /auth/start first.',
+    });
+  }
+
+  const allowedSender = getAllowedSender();
+  if (!allowedSender) {
+    return res.status(400).json({
+      error: 'No sender email set. POST to /settings/sender first.',
     });
   }
 
@@ -176,8 +272,9 @@ app.post('/poller/check-now', async (req, res) => {
 });
 
 /**
- * Preview the auto-reply message without sending anything
  * POST /poller/debug-reply
+ * Preview the auto-reply message without sending anything.
+ * Body: { senderName, subject }
  */
 app.post('/poller/debug-reply', (req, res) => {
   const { generateReplyMessage } = require('./replyGenerator');
@@ -197,12 +294,17 @@ app.get('/', (req, res) => {
     status: 'running',
     endpoints: {
       'GET  /': 'Health check',
-      'GET  /auth/start': 'Start Gmail OAuth2 flow',
-      'GET  /auth/callback': 'OAuth2 callback (handled by Google)',
-      'GET  /poller/status': 'Check poller status',
+      'GET  /auth/start': 'Get Google OAuth2 login URL',
+      'GET  /auth/callback': 'OAuth2 callback (called by Google)',
+      'GET  /auth/status': 'Check if backend is authenticated',
+      'GET  /settings': 'Get all settings',
+      'GET  /settings/sender': 'Get watched sender email',
+      'POST /settings/sender': 'Set watched sender email  { senderEmail }',
+      'GET  /poller/status': 'Get poller status',
       'POST /poller/start': 'Start auto-reply poller',
       'POST /poller/stop': 'Stop auto-reply poller',
-      'POST /poller/check-now': 'Manually trigger an email check',
+      'POST /poller/check-now': 'Trigger one manual email check',
+      'POST /poller/debug-reply': 'Preview reply without sending',
     },
   });
 });
@@ -213,11 +315,9 @@ app.get('/', (req, res) => {
 
 app.listen(PORT, () => {
   console.log(`\n🌐 Gmail Auto-Reply Backend running at http://localhost:${PORT}`);
-  console.log(`\n📋 Setup checklist:`);
-  console.log(`   1. Copy .env.example to .env and fill in your Google credentials`);
-  console.log(`   2. Visit http://localhost:${PORT}/auth/start to authorize Gmail`);
-  console.log(`   3. Copy the refresh_token into .env`);
-  console.log(`   4. POST to http://localhost:${PORT}/poller/start to begin auto-replies`);
-  console.log(`\n🎯 Monitoring: ${process.env.MY_EMAIL || '(set MY_EMAIL in .env)'}`);
-  console.log(`🎯 Allowed sender: ${process.env.ALLOWED_SENDER || '(set ALLOWED_SENDER in .env)'}\n`);
+  console.log(`\n📋 Status:`);
+  console.log(`   Authenticated : ${!!process.env.GOOGLE_REFRESH_TOKEN ? '✅ Yes' : '❌ No — visit /auth/start'}`);
+  console.log(`   My email      : ${process.env.MY_EMAIL || '(not set)'}`);
+  console.log(`   Watching      : ${getAllowedSender() || '(not set — use app Settings tab)'}`);
+  console.log(`\n👉 App endpoints ready at http://localhost:${PORT}\n`);
 });
